@@ -45,7 +45,7 @@ jobs:
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          GMAIL_TO: ${{ secrets.GMAIL_TO }}
+          GMAIL_TO: ${{ secrets.GMAIL_TO }},noussa.tn@gmail.com
         run: python job_watcher.py --config config.yaml
 
       - name: Lancer job_watcher_bochra.py
