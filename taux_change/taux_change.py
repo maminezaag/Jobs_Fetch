@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-taux_change.py - Alerte e-mail quand le cours EUR -> TND franchit un seuil.
+taux_change.py - Alerte e-mail uniquement si le cours EUR -> TND arrondi à deux décimales augmente.
 
-SOURCES (gratuites, sans clé, JSON, mises à jour UNE FOIS PAR JOUR vers minuit UTC)
-    1. https://open.er-api.com/v6/latest/EUR                          (ExchangeRate-API, accès libre)
-    2. https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/... (secours si la 1re ne répond pas)
-    Le dinar est fixé chaque jour sur le marché interbancaire (Banque centrale de Tunisie) : un cours par jour
-    suffit. C'est un cours MOYEN de marché : le taux réel d'un transfert (banque, Wise, Western Union...) est
-    différent et inclut des frais.
+SOURCES (gratuites, sans clé, généralement mises à jour une fois par jour)
+    1. https://open.er-api.com/v6/latest/EUR
+    2. currency-api (jsDelivr), en secours.
+    Le taux réel d'un transfert peut différer du cours moyen de marché.
 
-FONCTIONNEMENT (une exécution par jour, déclenchée par crontab.org via GitHub Actions)
-    - lit le cours, le compare aux seuils de config.json ;
-    - envoie UN e-mail au moment du franchissement, puis plus rien tant que le cours reste au-delà du seuil ;
-      le seuil est "réarmé" quand le cours revient de l'autre côté (avec une petite marge d'hystérésis) ;
-    - option : rapport hebdomadaire même sans franchissement ;
-    - mémorise l'état et un historique dans etat.json (commité par le workflow).
+FONCTIONNEMENT (cron-job.org à 08h00 et 20h00, Europe/Berlin)
+    - compare au dernier relevé réussi, même s'il date du même jour ;
+    - arrondit les deux taux à deux décimales (arrondi commercial) ;
+    - envoie un e-mail uniquement si le nouveau taux arrondi est supérieur ;
+    - mémorise chaque lecture, conserve l'historique quotidien existant.
 
 UTILISATION
     python taux_change.py              # normal
@@ -29,7 +26,9 @@ import os
 import smtplib
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from zoneinfo import ZoneInfo
 from email.mime.text import MIMEText
 
 import requests
@@ -103,7 +102,7 @@ def charger_etat(chemin):
                 return json.load(f)
         except (OSError, ValueError):
             log.warning("etat.json illisible : on repart de zéro")
-    return {"alerte_haut_envoyee": False, "alerte_bas_envoyee": False, "dernier_rapport": None, "historique": []}
+    return {"historique": []}
 
 
 def enregistrer_etat(chemin, etat):
@@ -115,37 +114,21 @@ def enregistrer_etat(chemin, etat):
 
 # ----------------------------------------------------------------------------- décision
 
-def decider(cfg, etat, taux, aujourdhui):
-    """
-    Retourne la liste des motifs d'e-mail ("haut", "bas", "rapport") et met à jour les drapeaux de l'état.
-    Une alerte n'est envoyée qu'au FRANCHISSEMENT ; elle est réarmée quand le cours revient de l'autre côté
-    du seuil d'au moins 'hysteresis'.
-    """
-    motifs = []
-    h = float(cfg.get("hysteresis", 0) or 0)
-    haut, bas = cfg.get("seuil_haut"), cfg.get("seuil_bas")
+def taux_affiche(taux):
+    return Decimal(str(taux)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    if haut is not None:
-        if taux >= haut and not etat.get("alerte_haut_envoyee"):
-            motifs.append("haut")
-            etat["alerte_haut_envoyee"] = True
-        elif taux < haut - h and etat.get("alerte_haut_envoyee"):
-            etat["alerte_haut_envoyee"] = False
-            log.info("Seuil haut réarmé (cours %.5f < %.5f)", taux, haut - h)
 
-    if bas is not None:
-        if taux <= bas and not etat.get("alerte_bas_envoyee"):
-            motifs.append("bas")
-            etat["alerte_bas_envoyee"] = True
-        elif taux > bas + h and etat.get("alerte_bas_envoyee"):
-            etat["alerte_bas_envoyee"] = False
-            log.info("Seuil bas réarmé (cours %.5f > %.5f)", taux, bas + h)
+def dernier_releve(etat):
+    """Compatible avec l'état existant, sans réinitialiser l'historique."""
+    precedent = etat.get("derniere_lecture")
+    if precedent and precedent.get("taux") is not None:
+        return precedent
+    hist = etat.get("historique", [])
+    return hist[-1] if hist else None
 
-    if cfg.get("rapport_hebdo") and aujourdhui.weekday() == int(cfg.get("jour_rapport", 0)) \
-            and etat.get("dernier_rapport") != aujourdhui.isoformat() and not motifs:
-        motifs.append("rapport")
-        etat["dernier_rapport"] = aujourdhui.isoformat()
-    return motifs
+
+def decider(precedent, taux):
+    return precedent is not None and taux_affiche(taux) > taux_affiche(precedent["taux"])
 
 
 def ajouter_historique(cfg, etat, taux, aujourdhui):
@@ -157,31 +140,21 @@ def ajouter_historique(cfg, etat, taux, aujourdhui):
 
 # ----------------------------------------------------------------------------- e-mail
 
-def construire_email(cfg, etat, motifs, taux, maj, source):
+def construire_email(cfg, precedent, taux, maj, source):
     src, dst = cfg["devise_source"], cfg["devise_cible"]
-    hist = etat.get("historique", [])
-    titres = {"haut": f"⬆ 1 {src} = {taux:.4f} {dst} : seuil haut {cfg.get('seuil_haut')} atteint",
-              "bas": f"⬇ 1 {src} = {taux:.4f} {dst} : seuil bas {cfg.get('seuil_bas')} atteint",
-              "rapport": f"Rapport hebdomadaire : 1 {src} = {taux:.4f} {dst}"}
-    sujet = "[Taux de change] " + " | ".join(titres[m] for m in motifs)
-
-    lignes = [f"1 {src} = {taux:.5f} {dst}", ""]
-    if len(hist) >= 2:
-        prec = hist[-2]
-        diff = taux - prec["taux"]
-        lignes.append(f"Variation depuis le {prec['date']} : {diff:+.5f} {dst} ({diff / prec['taux'] * 100:+.2f} %)")
-    derniers = [x["taux"] for x in hist[-30:]]
-    if len(derniers) >= 2:
-        lignes.append(f"Sur les {len(derniers)} derniers jours relevés : min {min(derniers):.4f} / max {max(derniers):.4f}")
-    lignes += ["",
-               f"Seuil haut : {cfg.get('seuil_haut') if cfg.get('seuil_haut') is not None else 'désactivé'}",
-               f"Seuil bas  : {cfg.get('seuil_bas') if cfg.get('seuil_bas') is not None else 'désactivé'}",
-               "",
-               f"Source : {source} (cours moyen de marché, mis à jour le {maj})",
-               "Attention : le taux réel d'un transfert (banque, Wise, Western Union...) est différent et inclut des frais.",
-               f"Vérification : {LIEN_VERIF.format(src=src, dst=dst)}",
-               "",
-               "Prochaine alerte : seulement si le cours repasse de l'autre côté du seuil puis le franchit à nouveau."]
+    ancien, nouveau = taux_affiche(precedent["taux"]), taux_affiche(taux)
+    def fmt(v):
+        return str(v).replace(".", ",")
+    sujet = f"[Taux de change] ↑ 1 {src} = {fmt(nouveau)} {dst} ({fmt(ancien)} → {fmt(nouveau)})"
+    lignes = [f"Ancien taux : 1 {src} = {fmt(ancien)} {dst}",
+              f"Nouveau taux : 1 {src} = {fmt(nouveau)} {dst}",
+              f"Augmentation affichée : +{fmt(nouveau - ancien)} {dst}",
+              f"Variation du taux affiché : +{(nouveau - ancien) / ancien * 100:.2f} %",
+              "", f"Dernier relevé précédent : {precedent.get('date', '?')}",
+              f"Relevé actuel : {datetime.now(ZoneInfo('Europe/Berlin')).strftime('%d/%m/%Y %H:%M %Z')}",
+              f"Source : {source} (mise à jour : {maj})",
+              "Le taux réel d'un transfert peut différer du cours moyen de marché.",
+              f"Vérification : {LIEN_VERIF.format(src=src, dst=dst)}"]
     return sujet, "\n".join(lignes)
 
 
@@ -211,23 +184,24 @@ def main(argv=None, session=None, aujourdhui=None):
     with open(os.path.join(BASE_DIR, "config.json"), encoding="utf-8") as f:
         cfg = json.load(f)
     chemin_etat = os.path.join(BASE_DIR, cfg.get("fichier_etat", "etat.json"))
-    aujourdhui = aujourdhui or datetime.now(timezone.utc).date()
+    aujourdhui = aujourdhui or datetime.now(ZoneInfo("Europe/Berlin")).date()
 
     taux, maj, source = lire_cours(session or requests.Session(), cfg["devise_source"], cfg["devise_cible"])
     etat = charger_etat(chemin_etat)
+    precedent = dernier_releve(etat)
+    alerte = decider(precedent, taux)
     ajouter_historique(cfg, etat, taux, aujourdhui)
-    motifs = decider(cfg, etat, taux, aujourdhui)
     etat["derniere_lecture"] = {"date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                 "taux": taux, "source": source, "maj_source": maj}
 
-    if motifs:
-        sujet, corps = construire_email(cfg, etat, motifs, taux, maj, source)
+    if alerte:
+        sujet, corps = construire_email(cfg, precedent, taux, maj, source)
         if args.dry_run:
             print(f"\n--- APERÇU (dry-run) ---\nObjet : {sujet}\n\n{corps}\n")
         else:
-            envoyer_email(sujet, corps)   # en cas d'échec : exception -> état NON enregistré -> nouvel essai demain
+            envoyer_email(sujet, corps)   # en cas d'échec : exception -> état NON enregistré -> nouvel essai à la prochaine exécution
     else:
-        log.info("Pas d'alerte (seuil haut : %s, seuil bas : %s)", cfg.get("seuil_haut"), cfg.get("seuil_bas"))
+        log.info("Pas d'alerte : %s -> %s", taux_affiche(precedent["taux"]) if precedent else "premier relevé", taux_affiche(taux))
 
     if not args.dry_run:
         enregistrer_etat(chemin_etat, etat)
